@@ -1,0 +1,202 @@
+POWER BI AGENT KIT - AZURE DEVOPS CHECKLIST
+===========================================
+
+BEFORE YOU START
+- Open the CLONED REPO in VS Code (not the OneDrive kit folder).
+- Use Terminal > New Terminal (PowerShell), and the same terminal throughout.
+- Run one command at a time. If a result does not match, stop.
+- In File Explorer, right-click Powerbi-agent-kit > Always keep on this device.
+- Replace anything in <angle brackets>.
+
+
+START: TELL THE TERMINAL WHERE THE KIT IS
+-----------------------------------------
+Use the folder that shows .github, docs and knowledge together.
+Keep one pair of quotes. Repeat this if you open a new terminal.
+
+    $kit = "<full path to Powerbi-agent-kit>"
+
+[ ] Check it:
+
+    Get-ChildItem $kit -Force | Select-Object Name
+
+    Expect: .github, .vscode, docs, knowledge, models, templates,
+            .gitignore, .mcp.json, SETUP.md
+
+
+A. BEFORE COPYING
+-----------------
+[ ] 1. Complete kit
+
+    (Get-ChildItem $kit -Recurse -File -Force).Count
+
+    Expect: 48 (one or two more can be extras such as desktop.ini)
+
+    (Get-ChildItem "$kit\.github\agents" -File).Count
+
+    Expect: 9
+
+    (Get-ChildItem "$kit\.github\skills" -Directory).Count
+
+    Expect: 14
+
+[ ] 2. Right repo
+
+    git rev-parse --show-toplevel
+
+    Expect: the cloned repo, not the OneDrive kit folder
+
+    git remote -v
+
+    Expect: your Azure DevOps power bi repo
+
+[ ] 3. Clean, and on the right branch
+
+    git status
+
+    Expect: working tree clean
+
+    If it is not clean, commit your own work first.
+    If it is on main or master, create the branch:
+
+    git pull
+    git switch -c agent-kit
+
+    If the branch already exists:
+
+    git switch agent-kit
+
+    Then:
+
+    git branch --show-current
+
+    Expect: agent-kit
+
+
+B. COPY, THEN CHECK
+-------------------
+Copies the kit without overwriting files you already have:
+
+    robocopy "$kit" "$PWD" /E /XC /XN /XO /XD .git
+
+    Expect: exit code 0 to 7 means no copy failures
+
+[ ] 4. Every file arrived
+
+    Get-ChildItem $kit -Recurse -File -Force | ForEach-Object { $r = $_.FullName.Substring($kit.TrimEnd('\').Length); if (-not (Test-Path -LiteralPath "$PWD$r")) { "MISSING $r" } elseif ((Get-FileHash -LiteralPath $_.FullName).Hash -ne (Get-FileHash -LiteralPath "$PWD$r").Hash) { "DIFFERENT $r" } }
+
+    Expect: no output, or DIFFERENT only for files your repo already had.
+    Merge those by hand (usually .gitignore).
+
+    No Node.js, and your repo had no .mcp.json before? Remove the kit's:
+
+    Remove-Item .mcp.json
+
+    It then shows as MISSING, which is fine.
+
+    Already had .github\copilot-instructions.md? Add the kit's rules
+    as a separate file, then fix any that contradict each other:
+
+    [IO.File]::WriteAllText("$PWD\.github\instructions\powerbi-kit.instructions.md", "---`napplyTo: '**'`n---`n" + [IO.File]::ReadAllText("$kit\.github\copilot-instructions.md"))
+
+[ ] 5. Your old .gitignore is not hiding the kit
+
+    git status --short --ignored .github knowledge docs .vscode
+
+    Expect: no lines starting with !!
+
+
+C. BEFORE COMMITTING
+--------------------
+    git add .
+
+[ ] 6. Only new files
+
+    git diff --cached --name-status | Select-String -NotMatch "^A"
+
+    Expect: no output, or only files you merged on purpose.
+    M = modified, D = deleted. Stop if you did not expect it.
+
+[ ] 7. Nothing sensitive
+
+    git diff --cached --name-only
+
+    Expect: kit files only. No PBIX, Excel, CSV or .env files.
+
+Commit:
+
+    git commit -m "Add Power BI agent kit"
+
+    If Git asks who you are, run these, then commit again:
+
+    git config user.name "<Your Name>"
+    git config user.email "<you@company.com>"
+
+
+D. AFTER PUSHING
+----------------
+This may trigger a pipeline that runs on every branch.
+
+    git push -u origin agent-kit
+
+[ ] 8. Branch is in Azure DevOps
+
+    git ls-remote --heads origin agent-kit
+
+    Expect: one line ending in refs/heads/agent-kit
+
+[ ] 9. Agents are in that branch
+
+    git ls-tree -r --name-only origin/agent-kit .github/agents
+
+    Expect: the 9 kit agents, plus any your repo already had
+
+[ ] 10. Nothing left to push
+
+    git status -sb
+
+    Expect: ## agent-kit...origin/agent-kit
+            with no "ahead" and no files listed
+
+    In the browser: Repos > Files > change the branch dropdown
+    from main to agent-kit.
+
+
+E. IN VS CODE
+-------------
+[ ] 11. Ctrl+Shift+P > Developer: Reload Window, then Ctrl+Alt+I
+        Expect: 9 kit agents in the Copilot Chat agent list:
+          analytics-engineer    catalog-builder    change-reviewer
+          dax-expert            model-documenter   model-reviewer
+          pbi-lead              report-analyst     report-builder
+
+[ ] 12. Type /skills
+        Expect: the kit's 14 skills, plus any you had
+
+[ ] 13. Select change-reviewer and ask:
+          Pass this change. I have no validator output.
+        Expect: FAIL
+
+
+F. FIRST TEST WITH A PBIP PROJECT
+---------------------------------
+Use an approved project only. Start with the read-only agents.
+
+[ ] 14. Validate it
+
+    powershell -NoProfile -ExecutionPolicy RemoteSigned -File .github/skills/validate-pbip/Test-PbipProject.ps1 -Path "<pbip folder>"
+
+    Expect: a RESULT line. Exit code 0 = no errors, 1 = errors found,
+            2 = could not run.
+    If company policy blocks the script, ask IT. Do not bypass it.
+
+[ ] 15. Select report-analyst and ask:
+          Explain every page of the report in <pbip folder>.
+        Expect: real page names, visuals and measures
+
+
+IF SOMETHING FAILS
+------------------
+- Note the step number and the message.
+- Leave out company names, links and data when you share it.
+- Agents load only while the agent-kit branch is checked out.
