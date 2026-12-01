@@ -1,0 +1,192 @@
+=====================================================================
+ ADF PIPELINE: BLOB STORAGE (CSV / EXCEL) -> AZURE SQL DATABASE
+ Using a staging table + Insert Stored Procedure
+=====================================================================
+
+Pattern:
+  [Copy data]  --on success-->  [Stored procedure]
+  Blob -> stg.Sales             EXEC dbo.usp_InsertSales
+
+Replace example names with your own:
+  dbo.Sales            = final target table
+  stg.Sales            = staging table
+  dbo.usp_InsertSales  = your insert stored procedure
+  your-adf-name        = your Data Factory name
+
+Assumption: the stored procedure reads from the staging table and
+inserts into the final table. (If it takes a table-valued parameter,
+see the section near the end.)
+
+
+---------------------------------------------------------------------
+ PART 1 - AZURE SETUP (ONE TIME)
+---------------------------------------------------------------------
+
+STEP 1. Allow ADF to reach the SQL server
+  Azure portal > your SQL server > Networking
+  Turn ON "Allow Azure services and resources to access this server"
+  Save.
+
+STEP 2. Let ADF read the storage account
+  Storage account > Access control (IAM) > Add role assignment
+  Role: Storage Blob Data Reader
+  Assign access to: Managed identity > select your Data Factory
+  Review + assign.
+
+STEP 3. Create the ADF user and staging table in SQL
+  Connect to the database as the Entra (Azure AD) admin and run:
+
+  -- Staging schema (skip if it already exists)
+  CREATE SCHEMA stg;
+  GO
+
+  -- ADF managed identity
+  CREATE USER [your-adf-name] FROM EXTERNAL PROVIDER;
+  ALTER ROLE db_datareader ADD MEMBER [your-adf-name];
+  ALTER ROLE db_datawriter ADD MEMBER [your-adf-name];
+  GRANT ALTER ON SCHEMA::stg TO [your-adf-name];          -- needed for TRUNCATE
+  GRANT EXECUTE ON dbo.usp_InsertSales TO [your-adf-name];
+  GO
+
+  -- Staging table (all text, matches the file's columns)
+  CREATE TABLE stg.Sales (
+      OrderId   NVARCHAR(50),
+      OrderDate NVARCHAR(50),
+      Customer  NVARCHAR(100),
+      Amount    NVARCHAR(50)
+  );
+
+  Your stored procedure moves data from stg.Sales into dbo.Sales,
+  converting types along the way, e.g. TRY_CONVERT(DATE, OrderDate).
+
+
+---------------------------------------------------------------------
+ PART 2 - ADF STUDIO
+---------------------------------------------------------------------
+
+STEP 4. Create linked services
+  Manage > Linked services > + New
+
+  a) Azure Blob Storage
+       Name: LS_Blob
+       Authentication: System-assigned managed identity
+       Select your storage account > Test connection
+
+  b) Azure SQL Database
+       Name: LS_AzureSql
+       Authentication: System-assigned managed identity
+       Select server and database > Test connection
+
+STEP 5. Create the source dataset
+  Author > + > Dataset
+
+  CSV file:
+    Type: DelimitedText    Name: DS_Blob_Source    Linked service: LS_Blob
+    Browse to the file
+    Tick "First row as header"
+    Check delimiter and quote character
+
+  Excel file:
+    Type: Excel            Name: DS_Blob_Source    Linked service: LS_Blob
+    Browse to the file
+    Choose the Sheet name
+    Tick "First row as header"
+
+STEP 6. Create the staging dataset
+  Type: Azure SQL Database
+  Name: DS_Sql_Staging
+  Linked service: LS_AzureSql
+  Table: stg.Sales
+
+STEP 7. Create the pipeline
+  + > Pipeline
+  Name: PL_Blob_To_Sql_Sales
+
+STEP 8. Add the Copy data activity
+  Drag "Copy data" onto the canvas. Name: Copy_To_Staging
+
+  Source tab:
+    Dataset: DS_Blob_Source
+
+  Sink tab:
+    Dataset: DS_Sql_Staging
+    Write behavior: Insert
+    Pre-copy script: TRUNCATE TABLE stg.Sales
+    Table option: Use existing
+
+  Mapping tab:
+    Click "Import schemas"
+    Confirm each file column maps to the right staging column
+
+STEP 9. Add the Stored procedure activity
+  From "General", drag "Stored procedure" onto the canvas.
+  Name: Load_Final_Table
+
+  Drag the GREEN "On success" arrow from Copy_To_Staging
+  to Load_Final_Table.
+
+  Settings tab:
+    Linked service: LS_AzureSql
+    Stored procedure name: dbo.usp_InsertSales
+    If the proc has parameters: click "Import" and fill in values
+      e.g. @{pipeline().RunId}
+
+STEP 10. Test
+  Click Debug. In the Output pane:
+    Copy_To_Staging  -> Rows read = Rows written
+    Load_Final_Table -> Succeeded
+  Then in SQL:
+    SELECT COUNT(*) FROM dbo.Sales;
+
+STEP 11. Publish
+  Click "Publish all".
+
+STEP 12. Schedule it
+  Add trigger > New/Edit > + New
+    Schedule        : runs at a set time (e.g. daily 6 AM Eastern)
+    Storage events  : runs when a file lands in the container
+                      (requires Microsoft.EventGrid provider registered
+                       on the subscription)
+
+
+---------------------------------------------------------------------
+ ALTERNATIVE - PROC TAKES A TABLE-VALUED PARAMETER
+---------------------------------------------------------------------
+
+  Example:
+    CREATE TYPE dbo.SalesType AS TABLE (...);
+    CREATE PROCEDURE dbo.usp_InsertSales @Sales dbo.SalesType READONLY ...
+
+  Skip Steps 3 (staging table), 6 and 9.
+  In Step 8, point the sink at a dataset for the final table and set:
+    Use: Stored procedure
+    Stored procedure name: dbo.usp_InsertSales
+    Table type: dbo.SalesType
+    Table type parameter name: Sales   (no @)
+  Note: slower than the staging pattern for large files.
+
+
+---------------------------------------------------------------------
+ TROUBLESHOOTING
+---------------------------------------------------------------------
+
+  Login failed / 403 Forbidden
+    -> Managed identity missing a role or SQL user. Recheck Steps 2-3.
+
+  Copy succeeds but final table is empty
+    -> Proc ran with nothing in stg.Sales, or filtered out every row.
+       Run the proc manually in SSMS to see why.
+
+  Conversion errors in the proc
+    -> Use TRY_CONVERT and look for rows that come out NULL.
+
+  Duplicate rows after re-runs
+    -> Make sure the proc doesn't re-insert existing rows
+       (use NOT EXISTS or MERGE on the key column).
+
+  Excel issues
+    -> Excel is source-only. Large workbooks are slow; save as CSV
+       upstream if possible. Use "Range" (e.g. A1:D500) to skip
+       title rows or merged cells above the header.
+
+=====================================================================
