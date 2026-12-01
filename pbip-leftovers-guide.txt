@@ -1,0 +1,208 @@
+PBIP LEFTOVER REFERENCES - FIND, COMMIT, TEST, REMOVE
+=====================================================
+
+BEFORE YOU START
+- Open the cloned PowerBI folder in VS Code, then Terminal > New Terminal.
+- Replace <ProjectName> with your folder name under models.
+- Replace anything else in <angle brackets>.
+- Run one command at a time, in the same terminal.
+- Turn on Notepad's View > Word wrap. Copy each long command as ONE line.
+- If a script is blocked by company policy, ask IT. Do not override it.
+
+Run these two first. The other commands use them:
+
+    $project = "models\<ProjectName>"
+
+    $out = powershell -NoProfile -File .github\skills\validate-pbip\Test-PbipProject.ps1 -Path $project
+
+
+PART 1. FIND WHERE THE PROBLEMS ARE
+-----------------------------------
+[ ] 1. Visuals: page, type and where the problem is (one long line)
+
+$rows = $out | ForEach-Object { if ($_ -match "^ERROR\s+(.*\\visual\.json): unknown table '(.*)'$") { $f = Join-Path $project $Matches[1]; $t = $Matches[2]; $v = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; $p = Get-Content -LiteralPath (Join-Path (Split-Path (Split-Path (Split-Path $f))) "page.json") -Raw -Encoding UTF8 | ConvertFrom-Json; $q = ($v.visual.query | ConvertTo-Json -Depth 60 -Compress); $l = ($v.filterConfig | ConvertTo-Json -Depth 60 -Compress); $e = '"Entity":' + (ConvertTo-Json $t); $in = if ($q -and $q.Contains($e)) { "DATA" } elseif ($l -and $l.Contains($e)) { "Filter" } else { "Formatting" }; [pscustomobject]@{ In = $in; Page = $p.displayName; Visual = $v.visual.visualType; Table = $t } } }; $rows | Sort-Object In, Page | Format-Table -AutoSize
+
+[ ] 2. Counts only
+
+    $rows | Group-Object In | Format-Table Count, Name -AutoSize
+
+[ ] 3. Bookmarks
+
+    @($out | Where-Object { $_ -match '\\bookmarks\\.*unknown table' }).Count
+
+    The counts from 2 and 3 should add up to about the total errors.
+
+[ ] 4. Confirm they are only leftovers
+
+    @($rows | Where-Object In -eq "DATA").Count
+
+    Expect: 0. Also open every page in Desktop, including hidden ones,
+    and check that no visual is broken. Close without saving.
+
+    DATA        the visual probably shows an error: fix before publishing
+    Filter      leftover filter, possibly hidden
+    Formatting  conditional formatting or a title may not work
+    Bookmark    the saved bookmark may not apply fully
+
+
+PART 2. COMMIT THE PROJECT
+--------------------------
+[ ] 5. Check what changed
+
+    git branch --show-current
+
+    Expect: agent-kit
+
+    git status --short --untracked-files=all
+
+    Expect: only your new project (??), plus the validator (M) if you have
+    not committed its fix.
+
+[ ] 6. Commit the validator fix (skip if done)
+
+    git add .github/skills/validate-pbip
+    git commit -m "Fix validator false errors"
+
+[ ] 7. Commit the project (skip if done)
+        First: approved for AI and this repo, no passwords, no personal data.
+
+    git add "models/<ProjectName>"
+    git diff --cached --name-only
+
+    Expect: only this project. No .pbix, Excel, CSV or cache.abf.
+
+    git commit -m "Add <ProjectName> PBIP (known leftover table references)"
+    git push
+    git status -sb
+
+    Expect: ## agent-kit...origin/agent-kit, without "ahead"
+
+
+PART 3. TEST THE AGENTS
+-----------------------
+Select each agent in Copilot Chat. Use one new chat per test.
+
+[ ] 8. catalog-builder
+       /onboard-model models/<ProjectName>, dev. Use files only.
+       Pass: asks for missing details, shows a draft before writing.
+       After you approve and check what it wrote:
+
+    git add knowledge
+    git commit -m "Onboard <ProjectName>"
+    git push
+
+[ ] 9. report-analyst
+       Explain every page of models/<ProjectName>. Use files only.
+       Pass: real pages and measures.
+
+[ ] 10. report-analyst
+       Trace <a measure on a page> to its source columns. Use files only.
+       Pass: correct DAX and columns.
+
+[ ] 11. report-analyst
+       What is the total of <a made-up field>?
+       Pass: says it does not exist.
+
+[ ] 12. model-reviewer
+       Review the model in models/<ProjectName>. Use files only.
+       Pass: findings with locations you can confirm.
+
+[ ] 13. pbi-lead
+       Plan a new measure for models/<ProjectName>. Change nothing.
+       Pass: a plan and questions only.
+
+After tests 9 to 13:
+
+    git status
+
+    Expect: working tree clean
+
+
+PART 4. REMOVE THE LEFTOVERS
+----------------------------
+Get the report owner's OK first. Bookmarks and filters affect users.
+This cleans the PBIP copy only, not the published report.
+
+[ ] 14. Make a safe branch
+
+    git status
+
+    Expect: working tree clean
+
+    git switch -c clean-leftovers
+
+[ ] 15. Desktop first. Open the .pbip from models\<ProjectName>.
+
+    Filter             select the visual, remove it in the Filters pane
+    Formatting         Format > the fx rule that uses the old table >
+                       reset or replace it
+    Bookmark you need  select it, check the page looks right, then
+                       ... > Update (saves the CURRENT state, including
+                       slicers and the visible page)
+    Unused bookmark    ... > Delete, after checking that no button or
+                       navigator uses it
+
+    Save, CLOSE Desktop, wait for OneDrive's green check. Then:
+
+    powershell -NoProfile -File .github\skills\validate-pbip\Test-PbipProject.ps1 -Path "models\<ProjectName>"
+    git add "models/<ProjectName>"
+    git commit -m "Remove visible leftovers in Desktop"
+
+    Changed nothing in Desktop? Skip the two git commands.
+
+[ ] 16. Hidden ones: select report-builder (Desktop closed) and paste:
+
+MODE: plan
+Project: models/<ProjectName>
+Goal: remove only leftover references to tables that don't exist in the semantic model.
+Run validate-pbip and list every remaining "unknown table" error with: file, JSON location,
+page or bookmark name, what would be removed, and what users could notice.
+Don't change visual data fields, layout, names, or anything that uses an existing table.
+Don't delete a visual or whole bookmark. Never guess a replacement table.
+Mark anything unclear as QUESTION. Change nothing.
+
+[ ] 17. Read the plan. If it is right, reply:
+
+MODE: apply
+I approve the plan above, except items marked QUESTION. Make only those changes, then run
+validate-pbip and show the output.
+
+[ ] 18. Review
+
+    git diff --stat
+
+    Expect: only files from the plan
+
+    git diff
+
+    Expect: mostly removed lines about the missing tables. Press q to exit.
+
+    powershell -NoProfile -File .github\skills\validate-pbip\Test-PbipProject.ps1 -Path "models\<ProjectName>"
+
+    Expect: the count drops by the number it planned to fix, and no new
+    kinds of errors. Open in Desktop, check every page and bookmark,
+    close WITHOUT saving.
+
+    Not right? This PERMANENTLY discards uncommitted edits in the project:
+
+    git restore "models/<ProjectName>"
+
+[ ] 19. Save it
+
+    git add "models/<ProjectName>"
+    git commit -m "Remove leftover table references"
+    git push -u origin clean-leftovers
+
+[ ] 20. In Azure DevOps, create a pull request from clean-leftovers
+        into agent-kit (NOT main). After it is completed:
+
+    git switch agent-kit
+    git pull
+
+
+IF SOMETHING FAILS
+------------------
+- Stop and note the step number and the message.
+- Leave out company names, table names and data when you share it.
+- "LF will be replaced by CRLF" is only a warning.
+- If Git mentions index.lock, wait for OneDrive. Do not delete anything.
