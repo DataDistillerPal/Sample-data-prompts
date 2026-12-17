@@ -1,0 +1,360 @@
+// =====================================================================================
+// DEFENDER FOR CLOUD RECOMMENDATIONS — BY RESOURCE, BY OWNER, BY CATEGORY
+// -------------------------------------------------------------------------------------
+// WHERE TO RUN:  Q1-Q16  -> Azure portal > Resource Graph Explorer
+//                          (or Power BI "Azure Resource Graph" connector for a report)
+//                T1-T3    -> Log Analytics (only if Continuous Export is set up; see Part C)
+//
+// OWNER LOGIC: owner = resource tag, else resource-group tag, else subscription tag.
+// Tag keys are CASE-SENSITIVE. Replace "Owner" / "owner" / "AppOwner" with the tag
+// names your organization actually uses (check: resources | project tags | take 50).
+//
+// STATUS VALUES: Unhealthy = needs fixing | Healthy = OK |
+//                NotApplicable = doesn't apply, or EXEMPTED (cause = "Exempt")
+// Resource Graph shows CURRENT state only; for trends over time see Part C.
+// =====================================================================================
+
+
+// =====================================================================================
+// PART A — MASTER WORK LIST (everything else is a variation of this)
+// =====================================================================================
+
+// Q1. Every open (unhealthy) recommendation with resource, owner, category, age
+securityresources
+| where type == "microsoft.security/assessments"
+| extend status         = tostring(properties.status.code),
+         recommendation = tostring(properties.displayName),
+         severity       = tostring(properties.metadata.severity),
+         categories     = strcat_array(properties.metadata.categories, ", "),
+         environment    = tostring(properties.resourceDetails.Source),     // Azure / Aws / Gcp
+         firstSeen      = todatetime(properties.status.firstEvaluationDate),
+         resourceId     = tolower(tostring(properties.resourceDetails.Id))
+| where status == "Unhealthy"
+| extend rgId     = tolower(extract(@"^(/subscriptions/[^/]+/resourcegroups/[^/]+)", 1, resourceId)),
+         daysOpen = datetime_diff('day', now(), firstSeen)
+| join kind=leftouter (
+    resources
+    | project resourceId = tolower(id), resourceName = name, resourceType = type,
+              resOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on resourceId
+| join kind=leftouter (
+    resourcecontainers
+    | where type == "microsoft.resources/subscriptions/resourcegroups"
+    | project rgId = tolower(id), resourceGroup = name,
+              rgOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on rgId
+| join kind=leftouter (
+    resourcecontainers
+    | where type == "microsoft.resources/subscriptions"
+    | project subscriptionId, subscriptionName = name,
+              subOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]))
+  ) on subscriptionId
+| extend owner       = coalesce(resOwner, rgOwner, subOwner, "UNASSIGNED"),
+         ownerSource = case(isnotempty(resOwner), "resource tag",
+                            isnotempty(rgOwner),  "resource group tag",
+                            isnotempty(subOwner), "subscription tag", "none")
+| project subscriptionName, resourceGroup, resourceName, resourceType, owner, ownerSource,
+          recommendation, severity, categories, environment, firstSeen, daysOpen, resourceId
+| order by severity asc, daysOpen desc
+// Tip: Download as CSV -> this is your tracker / email source.
+
+
+// =====================================================================================
+// PART B — SUMMARIES (each is self-contained)
+// =====================================================================================
+
+// Q2. BY OWNER — open items per owner, split by severity (meeting / scorecard view)
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend severity   = tostring(properties.metadata.severity),
+         resourceId = tolower(tostring(properties.resourceDetails.Id))
+| extend rgId = tolower(extract(@"^(/subscriptions/[^/]+/resourcegroups/[^/]+)", 1, resourceId))
+| join kind=leftouter (
+    resources | project resourceId = tolower(id),
+      resOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on resourceId
+| join kind=leftouter (
+    resourcecontainers | where type == "microsoft.resources/subscriptions/resourcegroups"
+    | project rgId = tolower(id),
+      rgOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on rgId
+| extend owner = coalesce(resOwner, rgOwner, "UNASSIGNED")
+| summarize total     = count(),
+            high      = countif(severity == "High"),
+            medium    = countif(severity == "Medium"),
+            low       = countif(severity == "Low"),
+            resources = dcount(resourceId)
+          by owner
+| order by high desc, total desc
+
+
+// Q3. BY OWNER, ONE ROW EACH WITH THEIR LIST OF RECOMMENDATIONS (ready to paste into an email)
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend recommendation = tostring(properties.displayName),
+         severity       = tostring(properties.metadata.severity),
+         resourceId     = tolower(tostring(properties.resourceDetails.Id))
+| extend rgId = tolower(extract(@"^(/subscriptions/[^/]+/resourcegroups/[^/]+)", 1, resourceId))
+| join kind=leftouter (
+    resources | project resourceId = tolower(id), resourceName = name,
+      resOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on resourceId
+| join kind=leftouter (
+    resourcecontainers | where type == "microsoft.resources/subscriptions/resourcegroups"
+    | project rgId = tolower(id),
+      rgOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on rgId
+| extend owner = coalesce(resOwner, rgOwner, "UNASSIGNED"),
+         item  = strcat("[", severity, "] ", recommendation, " — ", resourceName)
+| summarize openItems = count(), items = make_set(item, 100) by owner
+| order by openItems desc
+
+
+// Q4. BY RESOURCE — which individual resources have the most open recommendations
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend severity   = tostring(properties.metadata.severity),
+         recommendation = tostring(properties.displayName),
+         resourceId = tolower(tostring(properties.resourceDetails.Id))
+| summarize openRecs        = count(),
+            high            = countif(severity == "High"),
+            recommendations = make_set(recommendation, 50)
+          by resourceId
+| join kind=leftouter (
+    resources | project resourceId = tolower(id), resourceName = name, resourceType = type, resourceGroup,
+      owner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on resourceId
+| project resourceName, resourceType, resourceGroup, owner, openRecs, high, recommendations
+| order by high desc, openRecs desc
+
+
+// Q5. BY CATEGORY — Compute, Data, Networking, IdentityAndAccess, AppServices, Container...
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend severity = tostring(properties.metadata.severity),
+         categories = properties.metadata.categories
+| mv-expand category = categories to typeof(string)
+| extend category = iff(isempty(category), "Uncategorized", category)
+| summarize total = count(), high = countif(severity == "High"),
+            medium = countif(severity == "Medium"), low = countif(severity == "Low"),
+            distinctRecs = dcount(tostring(properties.displayName))
+          by category
+| order by total desc
+
+
+// Q6. BY SEVERITY — overall and per subscription
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend severity = tostring(properties.metadata.severity)
+| join kind=leftouter (
+    resourcecontainers | where type == "microsoft.resources/subscriptions"
+    | project subscriptionId, subscriptionName = name
+  ) on subscriptionId
+| summarize openItems = count() by subscriptionName, severity
+| order by subscriptionName asc, severity asc
+
+
+// Q7. BY RECOMMENDATION — which recommendations affect the most resources
+//     (best for "fix one setting, clear many findings" decisions)
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| summarize affectedResources = count(),
+            subscriptions     = dcount(subscriptionId)
+          by recommendation = tostring(properties.displayName),
+             severity       = tostring(properties.metadata.severity),
+             effort         = tostring(properties.metadata.implementationEffort),  // may be blank
+             userImpact     = tostring(properties.metadata.userImpact)             // may be blank
+| order by severity asc, affectedResources desc
+
+
+// Q8. BY RESOURCE TYPE — SQL servers vs storage vs VMs vs app services...
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend resourceId = tostring(properties.resourceDetails.Id),
+         severity   = tostring(properties.metadata.severity)
+| extend resourceType = tolower(extract(@"/providers/([^/]+/[^/]+)/", 1, resourceId))
+| summarize openItems = count(), high = countif(severity == "High"),
+            resources = dcount(resourceId)
+          by resourceType
+| order by openItems desc
+
+
+// Q9. BY SUBSCRIPTION AND RESOURCE GROUP — where the work is concentrated
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend resourceId = tostring(properties.resourceDetails.Id),
+         severity   = tostring(properties.metadata.severity)
+| extend resourceGroup = tolower(extract(@"/resourcegroups/([^/]+)", 1, resourceId))
+| join kind=leftouter (
+    resourcecontainers | where type == "microsoft.resources/subscriptions"
+    | project subscriptionId, subscriptionName = name
+  ) on subscriptionId
+| summarize openItems = count(), high = countif(severity == "High"),
+            resources = dcount(resourceId)
+          by subscriptionName, resourceGroup
+| order by high desc, openItems desc
+
+
+// Q10. BY SECURITY CONTROL — which control each open recommendation belongs to
+//      (controls carry the score points). If this returns nothing in your tenant, use
+//      query 2 in secure-score-and-sql-logs.kql for control-level totals instead.
+securityresources
+| where type == "microsoft.security/securescores/securescorecontrols"
+| extend control   = tostring(properties.displayName),
+         maxPoints = todouble(properties.score.max),
+         current   = todouble(properties.score.current)
+| mv-expand def = properties.definition.properties.assessmentDefinitions
+| extend assessmentKey = tolower(tostring(split(tostring(def.id), "/")[-1]))
+| distinct control, maxPoints, assessmentKey
+| join kind=inner (
+    securityresources
+    | where type == "microsoft.security/assessments"
+    | where tostring(properties.status.code) == "Unhealthy"
+    | project assessmentKey = tolower(name), recommendation = tostring(properties.displayName),
+              resourceId = tostring(properties.resourceDetails.Id)
+  ) on assessmentKey
+| summarize openItems = count(), recommendations = make_set(recommendation, 30)
+          by control, maxPoints
+| order by maxPoints desc
+
+
+// Q11. AGING — how long items have been open, per owner (SLA / escalation view)
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend severity   = tostring(properties.metadata.severity),
+         firstSeen  = todatetime(properties.status.firstEvaluationDate),
+         resourceId = tolower(tostring(properties.resourceDetails.Id))
+| extend daysOpen = datetime_diff('day', now(), firstSeen)
+| extend ageBucket = case(daysOpen <= 30, "0-30 days",
+                          daysOpen <= 60, "31-60 days",
+                          daysOpen <= 90, "61-90 days", "90+ days")
+| join kind=leftouter (
+    resources | project resourceId = tolower(id),
+      owner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on resourceId
+| extend owner = iff(isempty(owner), "UNASSIGNED (check RG tag)", owner)
+| summarize items = count(), highItems = countif(severity == "High") by owner, ageBucket
+| order by owner asc, ageBucket asc
+
+
+// Q12. OWNERSHIP GAPS — flagged resources with NO owner tag on resource or resource group
+//      (fix tagging first; otherwise nobody gets the ticket)
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend resourceId = tolower(tostring(properties.resourceDetails.Id))
+| extend rgId = tolower(extract(@"^(/subscriptions/[^/]+/resourcegroups/[^/]+)", 1, resourceId))
+| summarize openRecs = count() by resourceId, rgId
+| join kind=leftouter (
+    resources | project resourceId = tolower(id), resourceName = name, resourceType = type,
+      resOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on resourceId
+| join kind=leftouter (
+    resourcecontainers | where type == "microsoft.resources/subscriptions/resourcegroups"
+    | project rgId = tolower(id), resourceGroup = name,
+      rgOwner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on rgId
+| where isempty(resOwner) and isempty(rgOwner)
+| project resourceGroup, resourceName, resourceType, openRecs
+| order by openRecs desc
+
+
+// Q13. EXEMPTIONS — what's been exempted, on which resource, for which owner
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.cause) == "Exempt"
+| extend recommendation = tostring(properties.displayName),
+         reason         = tostring(properties.status.description),
+         resourceId     = tolower(tostring(properties.resourceDetails.Id))
+| join kind=leftouter (
+    resources | project resourceId = tolower(id), resourceName = name,
+      owner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+  ) on resourceId
+| project owner, resourceName, recommendation, reason, resourceId
+// Expiry dates live on the policy exemption itself:
+// policyresources | where type == "microsoft.authorization/policyexemptions"
+// | project name, category = properties.exemptionCategory, expiresOn = properties.expiresOn,
+//           scope = properties.policyAssignmentId, description = properties.description
+
+
+// Q14. GOVERNANCE ASSIGNMENTS — owners and due dates set via Defender governance rules
+//      (returns rows only if governance rules / manual owner assignments are in use)
+securityresources
+| where type == "microsoft.security/assessments/governanceassignments"
+| extend assignedOwner = tostring(properties.owner),
+         dueDate       = todatetime(properties.remediationDueDate),
+         gracePeriod   = tobool(properties.isGracePeriod),
+         assessmentId  = tolower(tostring(split(id, "/governanceAssignments/")[0]))
+| extend overdue = dueDate < now()
+| project assignedOwner, dueDate, overdue, gracePeriod, assessmentId
+| order by overdue desc, dueDate asc
+
+
+// Q15. BY ENVIRONMENT — Azure vs AWS vs GCP (if multicloud connectors exist)
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| summarize openItems = count(),
+            high = countif(tostring(properties.metadata.severity) == "High")
+          by environment = tostring(properties.resourceDetails.Source)
+
+
+// Q16. ONE OWNER'S FULL LIST — for a 1:1 or a follow-up email (set the name)
+securityresources
+| where type == "microsoft.security/assessments"
+| where tostring(properties.status.code) == "Unhealthy"
+| extend recommendation = tostring(properties.displayName),
+         severity       = tostring(properties.metadata.severity),
+         firstSeen      = todatetime(properties.status.firstEvaluationDate),
+         resourceId     = tolower(tostring(properties.resourceDetails.Id))
+| join kind=inner (
+    resources
+    | extend owner = coalesce(tostring(tags["Owner"]), tostring(tags["owner"]), tostring(tags["AppOwner"]))
+    | where owner =~ "<owner name or email>"
+    | project resourceId = tolower(id), resourceName = name, resourceType = type, resourceGroup, owner
+  ) on resourceId
+| project owner, resourceGroup, resourceName, resourceType, recommendation, severity, firstSeen
+| order by severity asc, firstSeen asc
+
+
+// =====================================================================================
+// PART C — TRENDS OVER TIME (Log Analytics)
+// -------------------------------------------------------------------------------------
+// Resource Graph has no history. To track progress month over month, turn on
+// Defender for Cloud > Environment settings > <subscription> > Continuous export >
+// Log Analytics workspace (export "Security recommendations", include snapshots).
+// Then run these in that workspace's Logs blade.
+// =====================================================================================
+
+// T1. Daily count of unhealthy recommendations by severity (trend line)
+SecurityRecommendation
+| where TimeGenerated > ago(90d)
+| summarize arg_max(TimeGenerated, RecommendationState, RecommendationSeverity)
+          by bin(TimeGenerated, 1d), RecommendationName, AssessedResourceId
+| where RecommendationState == "Unhealthy"
+| summarize unhealthy = count() by day = bin(TimeGenerated, 1d), RecommendationSeverity
+| render timechart
+
+// T2. Recently fixed (went Unhealthy -> Healthy in the last 30 days) — "wins" for the meeting
+SecurityRecommendation
+| where TimeGenerated > ago(30d)
+| summarize states = make_set(RecommendationState), lastState = arg_max(TimeGenerated, RecommendationState)
+          by RecommendationName, AssessedResourceId
+| where states has "Unhealthy" and RecommendationState == "Healthy"
+| project fixedOn = TimeGenerated, RecommendationName, AssessedResourceId
+
+// T3. Newly appeared findings in the last 7 days (what got worse)
+SecurityRecommendation
+| where RecommendationState == "Unhealthy"
+| summarize firstSeen = min(TimeGenerated) by RecommendationName, AssessedResourceId, RecommendationSeverity
+| where firstSeen > ago(7d)
+| order by RecommendationSeverity asc, firstSeen desc
